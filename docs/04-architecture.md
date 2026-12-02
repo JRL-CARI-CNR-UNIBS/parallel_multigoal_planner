@@ -56,7 +56,8 @@ sequenceDiagram
 
 | Class | File | Responsibility |
 |---|---|---|
-| `ParallelMultigoalPlannerActionServer` | `parallel_multigoal_planner_action_server.{hpp,cpp}` | Owns the action server, the robot model and the three service clients; for each goal fetches the planning scene, creates the collision checker, runs `execute()` and converts `Path` → `MotionPlanResponse`. |
+| `ParallelMultigoalPlannerActionServer` | `parallel_multigoal_planner_action_server.{hpp,cpp}` | Owns the action server and a `MultigoalPlanningPipeline`; for each goal runs `execute()` on a detached thread, which calls `MultigoalPlanningPipeline::plan()` with the feedback and cancellation callbacks and reports the result. |
+| `MultigoalPlanningPipeline` | `multigoal_planning_pipeline.{hpp,cpp}` | Action-independent planning pipeline. Owns the robot model and the three service clients; `plan()` resolves the group, fetches the planning scene, creates the collision checker, builds the goal set, runs the MI-RRT* loop and converts `Path` → `MotionPlanResponse`. `PlanningHooks` (per request, all optional) let other packages wrap the checker, replace sampler/solver, check the start, and post-process the path (used e.g. by `pose_constraints_planner`). |
 | `GoalSetBuilder` | `goal_set_builder.{hpp,cpp}` | Turns `goal_constraints[]` into a flat `std::vector<Eigen::VectorXd>` of candidate joint-space goals. Owns the `~get_bounds` / `~get_task_redundant_ik_array` request/response plumbing, and filters IK solutions with the collision checker it is given. |
 | `graph::collision_check::ParallelMoveitCollisionChecker` | `moveit_collision_checker` package | In-process collision checker on a local copy of the planning scene. One instance per goal, shared by `GoalSetBuilder` (IK filtering) and `MultigoalSolver` (tree extension). |
 | `reorderByJointName()` | `joint_order_utils.hpp` | The one place that maps a `(names, values)` pair (from a `JointState`, a `JointConstraint[]`, or an IK response) onto the canonical joint order. Every `Eigen::VectorXd` in the planner goes through this. |
@@ -91,7 +92,7 @@ Calling it directly would give no way to check `gh->is_canceling()` or call
 returns `true` at *every* improvement of the global best cost (the first
 solution included), so `solve()` is a first-solution planner.
 
-`execute()` runs its own loop, with the cancellation check, the periodic
+`MultigoalPlanningPipeline::plan()` runs its own loop, with the cancellation check, the periodic
 feedback publish, and this stopping criterion (checked before each
 `update()`):
 

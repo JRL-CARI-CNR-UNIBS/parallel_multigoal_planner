@@ -24,6 +24,7 @@ find_package(moveit_collision_checker REQUIRED)
 
 add_library(${PROJECT_NAME} SHARED
   src/${PROJECT_NAME}/goal_set_builder.cpp
+  src/${PROJECT_NAME}/multigoal_planning_pipeline.cpp
   src/${PROJECT_NAME}/parallel_multigoal_planner_action_server.cpp
 )
 

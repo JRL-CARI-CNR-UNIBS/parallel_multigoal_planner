@@ -12,6 +12,11 @@ It covers the C++ classes and functions and the scripts. The ROS interface of th
 - [`include/parallel_multigoal_planner/goal_set_builder.hpp`](#includeparallel_multigoal_plannergoal_set_builderhpp)
   - [`parallel_multigoal_planner::GoalSetBuilder`](#class-parallel_multigoal_plannergoalsetbuilder)
 - [`include/parallel_multigoal_planner/joint_order_utils.hpp`](#includeparallel_multigoal_plannerjoint_order_utilshpp)
+- [`include/parallel_multigoal_planner/multigoal_planning_pipeline.hpp`](#includeparallel_multigoal_plannermultigoal_planning_pipelinehpp)
+  - [`parallel_multigoal_planner::PlanningContext`](#struct-parallel_multigoal_plannerplanningcontext)
+  - [`parallel_multigoal_planner::PlanningHooks`](#struct-parallel_multigoal_plannerplanninghooks)
+  - [`parallel_multigoal_planner::PlanningResult`](#struct-parallel_multigoal_plannerplanningresult)
+  - [`parallel_multigoal_planner::MultigoalPlanningPipeline`](#class-parallel_multigoal_plannermultigoalplanningpipeline)
 - [`include/parallel_multigoal_planner/parallel_multigoal_planner_action_server.hpp`](#includeparallel_multigoal_plannerparallel_multigoal_planner_action_serverhpp)
   - [`parallel_multigoal_planner::ParallelMultigoalPlannerActionServer`](#class-parallel_multigoal_plannerparallelmultigoalplanneractionserver)
 - [Scripts](#scripts)
@@ -79,19 +84,66 @@ Reorder a (names, values) pair into the given canonical joint order.
 
 **Returns:** false (with `error` populated) if any canonical joint is missing from `names`.
 
+## include/parallel_multigoal_planner/multigoal_planning_pipeline.hpp
+
+### struct `parallel_multigoal_planner::PlanningContext`
+
+Data of one planning request, available to the hooks: `request`, `verbose`, `joint_names` (planner joint order), `lower_bound`, `upper_bound`, `start_q`, `scene` (snapshot of the planning scene), `allowed_time` [s], `logger`.
+
+### struct `parallel_multigoal_planner::PlanningHooks`
+
+Optional customization points of `MultigoalPlanningPipeline::plan()`, set per request. An empty `std::function` keeps the default behaviour. Since the hooks are given to each `plan()` call, they can capture per-request data and are safe with concurrent requests.
+
+| Hook | Called | Default |
+|---|---|---|
+| `on_start(ctx, error_code, error) -> bool` | once the start is known and collision-free, before building the goal set; return false to abort with `error_code` | none |
+| `make_checker(ctx, base) -> CollisionCheckerPtr` | after `on_start`; the result is used for goal filtering and by the solver | the MoveIt checker `base` |
+| `make_sampler(ctx) -> SamplerPtr` | before creating the solver | `UniformSampler` on the joint bounds |
+| `make_solver(ctx, metrics, checker, sampler, goal_cost_fcn) -> shared_ptr<MultigoalSolver>` | the solver is then configured with the `mirrt_star.` parameters | `MultigoalSolver` |
+| `post_process(ctx, checker, metrics, solution) -> PathPtr` | on success, before the conversion to a trajectory | none |
+
+### struct `parallel_multigoal_planner::PlanningResult`
+
+Outcome of `plan()`: `response` (error code SUCCESS on success), `canceled`, `solution`, `stop_reason`, `iterations`, `improvements`, `planning_time`, `first_solution_time`, `min/max/average_iteration_time` [s], `utopia`, `candidate_goals`, `registered_goals`.
+
+### class `parallel_multigoal_planner::MultigoalPlanningPipeline`
+
+Per-request multi-goal planning with MI-RRT*, independent of the action interface. `plan()` runs the whole pipeline of a `moveit_msgs/MotionPlanRequest`:
+
+1. Takes the joint set of request.group_name from the MoveIt robot model, and the joint bounds from ik_solver's get_bounds (cached after the first call).
+2. Fetches the current planning scene from move_group (`get_planning_scene`), adds `collision_padding` to the group links and builds a local `graph::collision_check::ParallelMoveitCollisionChecker` on it.
+3. Checks the start state, then turns every element of request.goal_constraints into zero or more candidate joint-space goal configurations via `GoalSetBuilder`.
+4. Feeds the candidate set to a `graph::mirrt_star::MultigoalSolver` and drives its update() loop, so that cancellation and feedback work, refining after the first solution until the utopia threshold, the time budget, or `max_refine_time`.
+5. Converts the resulting path into a MotionPlanResponse.
+
+`plan()` can be called concurrently from several threads.
+
+```cpp
+MultigoalPlanningPipeline(const rclcpp::Node::SharedPtr &node, const graph::core::LoggerPtr &logger)
+```
+
+Declare the parameters, load the robot model and create the service clients. Parameters: `ik_solver_ns` ("ik_solver"), `planning_scene_service` ("/get_planning_scene"), `service_timeout_s` (5.0), `default_allowed_planning_time` (5.0), `direct_connect_time` (0.2), `max_iterations` (1000000), `feedback_period_iterations` (200), `waypoint_dt_s` (0.5), `checker_resolution` (0.02), `checker_threads` (4), `collision_padding` (0.0 m, read at every request), `max_refine_time` (-1.0, read at every request). The mirrt* parameters are the node parameters under `mirrt_star.`, read at every request. The node must not be added to an executor yet, and must be spun on another thread while `plan()` runs.
+
+**Throws:** std::runtime_error if the robot model cannot be loaded.
+
+```cpp
+PlanningResult plan(const moveit_msgs::msg::MotionPlanRequest &req, bool verbose, const FeedbackFcn &feedback, const CancelFcn &is_canceling, const PlanningHooks &hooks=PlanningHooks()) const
+```
+
+Plan for one request. `feedback(status, progress)` and `is_canceling()` may be empty. On failure the response carries the error code; on cancellation `canceled` is true and the code is PREEMPTED.
+
+| Other function | Description |
+|---|---|
+| `static MotionPlanResponse errorResponse(const MotionPlanRequest &req, int32_t error_code)` | Response with an error code and no trajectory. |
+| `robotModel()`, `node()`, `graphLogger()` | Accessors. |
+
 ## include/parallel_multigoal_planner/parallel_multigoal_planner_action_server.hpp
 
 ### class `parallel_multigoal_planner::ParallelMultigoalPlannerActionServer`
 
 Action server for parallel_multigoal_planner_msgs/action/ParallelMultigoalPlan.
 
-On each accepted goal (executed on its own detached thread, see handle_accepted()):
-
-1. Takes the joint set of motion_plan_request.group_name from the MoveIt robot model, and the joint bounds from ik_solver's get_bounds (cached after the first call).
-2. Fetches the current planning scene from move_group (`get_planning_scene`) and builds a local graph::collision_check::ParallelMoveitCollisionChecker on it: all collision checks are done in-process, no collision service.
-3. Turns every element of motion_plan_request.goal_constraints into zero or more candidate joint-space goal configurations, via `GoalSetBuilder` (IK service + local collision check for Cartesian elements, straight pass-through for joint-space elements).
-4. Feeds the candidate set to a fresh graph::mirrt_star::MultigoalSolver and drives its update() loop directly (rather than the blocking TreeSolver::solve()) so that goal cancellation and feedback publishing both work.
-5. Converts the resulting graph::core::Path into a MotionPlanResponse.
+Each accepted goal is executed on its own detached thread (see handle_accepted()) by `MultigoalPlanningPipeline::plan()` (see above), with feedback publishing and cancellation.
 
 #### Public types
 
@@ -115,9 +167,7 @@ using parallel_multigoal_planner::ParallelMultigoalPlannerActionServer::GoalHand
 ParallelMultigoalPlannerActionServer(const rclcpp::Node::SharedPtr &node)
 ```
 
-Declare the parameters, load the robot model, create the service clients and start the action server.
-
-Parameters: `ik_solver_ns` ("ik_solver"), `planning_scene_service` ("/get_planning_scene"), `service_timeout_s` (5.0), `default_allowed_planning_time` (5.0), `direct_connect_time` (0.2), `max_iterations` (1000000), `feedback_period_iterations` (200), `waypoint_dt_s` (0.5), `checker_resolution` (0.02), `checker_threads` (4). The parameters of the mirrt* solver are the node parameters under `mirrt_star.` (e.g. `mirrt_star.max_distance`); they are read at every request. See `docs/05-tuning-and-parameters.md`.
+Create the planning pipeline and start the action server. The parameters are those of `MultigoalPlanningPipeline`. See `docs/05-tuning-and-parameters.md`.
 
 **Parameters:**
 

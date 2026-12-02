@@ -8,7 +8,7 @@ ROS 2 parameters of the node, under the `mirrt_star.` prefix (see
 
 ## Node parameters
 
-These are declared by `ParallelMultigoalPlannerActionServer` and behave like
+These are declared by `MultigoalPlanningPipeline` (created by `ParallelMultigoalPlannerActionServer`) and behave like
 any other ROS 2 node parameter — set them via a params file, `-p` on the
 command line, or launch-file arguments. Full reference table:
 [README → Parameters](../README.md#parameters).
